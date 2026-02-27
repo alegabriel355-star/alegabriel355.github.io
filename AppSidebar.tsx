@@ -1,0 +1,9 @@
+fastapi==0.115.6
+uvicorn[standard]==0.32.1
+pydantic-settings==2.6.1
+httpx==0.27.2
+python-multipart==0.0.17
+joblib==1.4.2
+scikit-learn==1.5.2
+pandas==2.2.3
+numpy==2.1.3

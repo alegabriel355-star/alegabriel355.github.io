@@ -1,0 +1,163 @@
+from __future__ import annotations
+
+import os
+from dataclasses import dataclass
+
+import joblib
+import numpy as np
+import pandas as pd
+from sklearn.compose import ColumnTransformer
+from sklearn.ensemble import GradientBoostingClassifier
+from sklearn.linear_model import LogisticRegression
+from sklearn.metrics import accuracy_score, log_loss, roc_auc_score
+from sklearn.model_selection import train_test_split
+from sklearn.pipeline import Pipeline
+from sklearn.preprocessing import OneHotEncoder
+
+from app.config import settings
+
+
+LABELS = ['home', 'draw', 'away']
+
+
+@dataclass
+class TrainResult:
+    model: Pipeline
+    metrics: dict
+    n_rows: int
+
+
+def _ensure_storage():
+    os.makedirs(settings.storage_dir, exist_ok=True)
+
+
+def load_dataset() -> pd.DataFrame:
+    _ensure_storage()
+    if not os.path.exists(settings.dataset_path):
+        return pd.DataFrame()
+    return pd.read_csv(settings.dataset_path)
+
+
+def append_rows(df_new: pd.DataFrame) -> int:
+    _ensure_storage()
+    df_old = load_dataset()
+    df_all = pd.concat([df_old, df_new], ignore_index=True)
+    df_all.to_csv(settings.dataset_path, index=False)
+    return len(df_all)
+
+
+def _build_pipeline(model_type: str) -> Pipeline:
+    cat_features = ['sport', 'league', 'home', 'away']
+    num_features = ['odds_home', 'odds_away', 'odds_draw']
+
+    pre = ColumnTransformer(
+        transformers=[
+            ('cat', OneHotEncoder(handle_unknown='ignore'), cat_features),
+            ('num', 'passthrough', num_features),
+        ],
+        remainder='drop',
+    )
+
+    if model_type == 'gbdt':
+        clf = GradientBoostingClassifier(random_state=42)
+    else:
+        # multinomial logistic regression
+        clf = LogisticRegression(
+            max_iter=2000,
+            multi_class='multinomial',
+            n_jobs=None,
+        )
+
+    return Pipeline(steps=[('pre', pre), ('clf', clf)])
+
+
+def train_model(model_type: str = 'logreg', test_size: float = 0.2, random_state: int = 42) -> TrainResult:
+    df = load_dataset()
+    if df.empty or len(df) < 20:
+        raise ValueError('Dataset insuficiente. Sube al menos 20 filas para entrenar.')
+
+    # ensure schema columns
+    for c in ['league', 'odds_draw']:
+        if c not in df.columns:
+            df[c] = np.nan
+
+    X = df[['sport', 'league', 'home', 'away', 'odds_home', 'odds_away', 'odds_draw']].copy()
+    y = df['outcome'].astype(str)
+
+    X_train, X_test, y_train, y_test = train_test_split(
+        X, y, test_size=test_size, random_state=random_state, stratify=y
+    )
+
+    pipe = _build_pipeline(model_type)
+    pipe.fit(X_train, y_train)
+
+    proba = pipe.predict_proba(X_test)
+    pred = pipe.predict(X_test)
+
+    # metrics
+    metrics: dict[str, float] = {
+        'accuracy': float(accuracy_score(y_test, pred)),
+        'log_loss': float(log_loss(y_test, proba, labels=pipe.classes_)),
+    }
+
+    # AUC only if binary
+    if len(pipe.classes_) == 2:
+        try:
+            metrics['roc_auc'] = float(roc_auc_score((y_test == pipe.classes_[1]).astype(int), proba[:, 1]))
+        except Exception:
+            pass
+
+    _ensure_storage()
+    joblib.dump({'model': pipe, 'classes': list(pipe.classes_)}, settings.model_path)
+
+    return TrainResult(model=pipe, metrics=metrics, n_rows=len(df))
+
+
+def load_model():
+    _ensure_storage()
+    if not os.path.exists(settings.model_path):
+        return None
+    obj = joblib.load(settings.model_path)
+    return obj['model'], obj.get('classes')
+
+
+def predict_prob(payload: dict) -> dict[str, float]:
+    loaded = load_model()
+    if loaded is None:
+        raise ValueError('No hay modelo entrenado aún. Ejecuta /training/train primero.')
+    model, classes = loaded
+    df = pd.DataFrame([payload])
+    for c in ['league', 'odds_draw']:
+        if c not in df.columns:
+            df[c] = np.nan
+    proba = model.predict_proba(df)[0]
+    classes = list(model.classes_) if classes is None else classes
+
+    out = {str(c): float(p) for c, p in zip(classes, proba)}
+
+    # normalize to include missing labels if needed
+    for lab in LABELS:
+        out.setdefault(lab, 0.0)
+    s = sum(out.values())
+    if s > 0:
+        out = {k: v / s for k, v in out.items()}
+    return out
+
+
+def kelly_stake(bankroll: float, p: float, odds: float, risk_mode: str = 'conservador') -> tuple[float, float]:
+    """Classic Kelly with caps depending on risk mode."""
+    b = odds - 1.0
+    q = 1.0 - p
+    f = (b * p - q) / b if b > 0 else 0.0
+    f = max(0.0, min(f, 1.0))
+
+    # Risk caps
+    caps = {
+        'conservador': 0.05,
+        'agresivo': 0.12,
+        'max_ganancia': 0.25,
+    }
+    cap = caps.get(risk_mode, 0.05)
+    f_capped = min(f, cap)
+    stake = bankroll * f_capped
+    return float(stake), float(f_capped)
